@@ -3064,7 +3064,42 @@ class Transformer {
                     maximum = std::max(maximum, scores[item]);
                 }
 #else
-                for (int item = 0; item < count; ++item) {
+#if !defined(TERNLOG_INT8_QK_CACHE_DYNAMIC)
+                // Four keys per step: integer SDOT sums reduced with pairwise adds, then
+                // the same scale as the scalar loop below. Integer sums are exact, both
+                // paths multiply by the same score_scale and the max is order-independent;
+                // output is bit-identical to the scalar loop (verified for this build).
+                const float score_scale = qk_cache_scale * qk_cache_scale * attention_scale;
+                int first_scalar_item = 0;
+                if (qk_dimension == 16) {
+                    int vector_items = 0;
+                    const int8x16_t query_vector = vld1q_s8(rounded_query);
+                    float32x4_t vector_maximum = vdupq_n_f32(-std::numeric_limits<float>::max());
+                    const auto key_at = [&](int item) {
+                        int cached_slot = oldest + item;
+                        if (cached_slot >= capacity) cached_slot -= capacity;
+                        return vld1q_s8(key_cache(layer_index, head, cached_slot));
+                    };
+                    const int32x4_t zero = vdupq_n_s32(0);
+                    for (; vector_items + 4 <= count; vector_items += 4) {
+                        const int item = vector_items;
+                        const int32x4_t a0 = vdotq_s32(zero, query_vector, key_at(item));
+                        const int32x4_t a1 = vdotq_s32(zero, query_vector, key_at(item + 1));
+                        const int32x4_t a2 = vdotq_s32(zero, query_vector, key_at(item + 2));
+                        const int32x4_t a3 = vdotq_s32(zero, query_vector, key_at(item + 3));
+                        const int32x4_t sums =
+                            vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+                        const float32x4_t values = vmulq_n_f32(vcvtq_f32_s32(sums), score_scale);
+                        vst1q_f32(scores + vector_items, values);
+                        vector_maximum = vmaxq_f32(vector_maximum, values);
+                    }
+                    maximum = std::max(maximum, vmaxvq_f32(vector_maximum));
+                    first_scalar_item = vector_items;
+                }
+#else
+                const int first_scalar_item = 0;
+#endif
+                for (int item = first_scalar_item; item < count; ++item) {
                     const int cached_slot = (oldest + item) % capacity;
                     const KeyCacheScalar* cached_key = key_cache(
                         layer_index, head, cached_slot
@@ -3079,7 +3114,7 @@ class Transformer {
 #else
                     scores[item] = static_cast<float>(dot(
                         rounded_query, cached_key, qk_dimension
-                    )) * (qk_cache_scale * qk_cache_scale * attention_scale);
+                    )) * score_scale;
 #endif
                     maximum = std::max(maximum, scores[item]);
                 }
