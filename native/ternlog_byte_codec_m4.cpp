@@ -4,9 +4,13 @@
 #include <arm_acle.h>
 #include <zlib.h>
 
+#include <atomic>
 #include <fstream>
 #include <future>
 #include <stdexcept>
+#include <thread>
+
+#include "cm.h"
 
 #if defined(TERNLOG_FFN_BATCH4_HOOK)
 #include "m4_vocab_ffn_batch4_hook.h"
@@ -559,19 +563,24 @@ constexpr std::uint64_t tli_arithmetic_tag() {
     return tag;
 }
 
-std::array<std::uint8_t, 16> stream_model_fingerprint(
-    bool adaptive_integer
-) {
+std::array<std::uint8_t, 16> model_fingerprint_with_tag(std::uint64_t tag) {
     std::array<std::uint8_t, 16> result{};
     std::copy_n(layout::kModelFingerprint, result.size(), result.begin());
-    if (!adaptive_integer) return result;
-    const std::uint64_t tag = tli_arithmetic_tag();
     const std::uint64_t second = (tag << 29) | (tag >> 35);
     for (int index = 0; index < 8; ++index) {
         result[index] ^= static_cast<std::uint8_t>(tag >> (index * 8));
         result[index + 8] ^= static_cast<std::uint8_t>(second >> (index * 8));
     }
     return result;
+}
+
+std::array<std::uint8_t, 16> stream_model_fingerprint(
+    bool adaptive_integer
+) {
+    if (!adaptive_integer) {
+        return model_fingerprint_with_tag(0);
+    }
+    return model_fingerprint_with_tag(tli_arithmetic_tag());
 }
 
 std::vector<std::uint8_t> make_header(
@@ -2203,11 +2212,409 @@ std::vector<std::uint8_t> compress_safe(
     return compress_raw(input);
 }
 
+// ---------------------------------------------------------------------------
+// TLS1: sliding-context network + integer bitwise context mixing (cm.h) +
+// binary arithmetic coder. Lanes split the input into contiguous byte ranges;
+// each lane is independent (own model state, KV cache, mixer, coder).
+// Header: "TLS1" | u64 size | u32 crc32 | 16B fingerprint | u16 attention window |
+// u8 views | u8 table bits | u8 lanes | lanes x u64 payload bytes.
+// views == 2 adds a second sliding view of the same network with a 256-byte
+// attention window.
+constexpr int kSecondViewWindow = 256;
+constexpr std::uint64_t tls_arithmetic_tag() {
+    // Bump the constant on any change to TLS1 semantics.
+    std::uint64_t tag = tli_arithmetic_tag() ^ 0x544c533100000001ULL;
+#if !defined(TERNLOG_SHARED_ROPE)
+    tag ^= 0x0100;  // RoPE from libm, not the deterministic shared-RoPE path
+#endif
+#if defined(TERNLOG_RECURRENT_ROPE)
+    tag ^= 0x0200;
+#endif
+    return tag;
+}
+
+std::array<std::uint8_t, 16> tls_fingerprint() {
+    return model_fingerprint_with_tag(tls_arithmetic_tag());
+}
+
+// Network logits -> 511-node probability-sum tree (same exp2_quartic softmax as TLI).
+// noinline: encoder and decoder must run one copy of this float code.
+[[gnu::noinline]] void network_tree(const float* logits, float* tree, int& argmax, float& pmax) {
+    float32x4_t maximum = vld1q_f32(logits);
+    for (int symbol = 4; symbol < 256; symbol += 4) {
+        maximum = vmaxq_f32(maximum, vld1q_f32(logits + symbol));
+    }
+    const float32x4_t scalar_maximum = vdupq_n_f32(vmaxvq_f32(maximum));
+    float32x4_t sum = vdupq_n_f32(0.0F);
+    for (int symbol = 0; symbol < 256; symbol += 4) {
+        const float32x4_t values =
+            exp2_quartic(vsubq_f32(vld1q_f32(logits + symbol), scalar_maximum));
+        vst1q_f32(tree + 256 + symbol, values);
+        sum = vaddq_f32(sum, values);
+    }
+    const float inverse = 1.0F / vaddvq_f32(sum);
+    pmax = 0.0F;
+    argmax = 0;
+    for (int symbol = 0; symbol < 256; ++symbol) {
+        const float probability = tree[256 + symbol] * inverse + 1e-7F;
+        tree[256 + symbol] = probability;
+        if (probability > pmax) {
+            pmax = probability;
+            argmax = symbol;
+        }
+    }
+    for (int node = 255; node >= 1; --node) {
+        tree[node] = tree[2 * node] + tree[2 * node + 1];
+    }
+}
+
+void uniform_tree(float* tree, int& argmax, float& pmax) {
+    for (int symbol = 0; symbol < 256; ++symbol) {
+        tree[256 + symbol] = 1.0F / 256.0F;
+    }
+    for (int node = 255; node >= 1; --node) {
+        tree[node] = tree[2 * node] + tree[2 * node + 1];
+    }
+    argmax = 0;
+    pmax = 1.0F / 256.0F;
+}
+
+std::unique_ptr<Transformer> tls_model(int window) {
+    auto model = std::make_unique<Transformer>();
+    model->reset();
+    model->set_attention_window(window);
+    model->enable_exact_rope();
+    return model;
+}
+
+// Lane positions are int32 in the match model, so lanes are capped below 2 GiB.
+constexpr std::size_t kTlsMaxLaneBytes = std::size_t{1} << 31;
+constexpr int kTlsMinTableBits = 16;
+constexpr int kTlsMaxTableBits = 22;  // tables: at most ~200 MB per lane
+// Each coded bit narrows the coder's range by at least a factor 65535/65536 (up to
+// rounding that the +4-byte slack below absorbs for lanes < 2^31), so a lane of n bytes
+// needs more than n / 45426 payload bytes: n <= (payload + 4) * 45426 for every stream
+// the encoder writes. Used to reject size claims a payload cannot back.
+constexpr std::uint64_t kTlsMaxBytesPerPayloadByte = 45426;
+
+// Context-table size for a lane: 2^(ceil(log2(bytes)) + 2) slots, clamped to
+// [2^18, 2^22]. This is the default and the most --table-bits may ask for.
+int tls_table_bits_limit(std::size_t lane_bytes) {
+    int bits = 0;
+    while ((std::size_t{1} << bits) < std::max<std::size_t>(lane_bytes, 1)) {
+        ++bits;
+    }
+    return std::clamp(bits + 2, 18, kTlsMaxTableBits);
+}
+
+std::size_t tls_lane_start(std::size_t size, int lanes, int lane) {
+    return static_cast<std::size_t>((static_cast<unsigned __int128>(size) * lane) / lanes);
+}
+
+std::size_t tls_largest_lane(std::size_t size, int lanes) {
+    std::size_t largest = 0;
+    for (int lane = 0; lane < lanes; ++lane) {
+        const std::size_t lane_bytes =
+            tls_lane_start(size, lanes, lane + 1) - tls_lane_start(size, lanes, lane);
+        largest = std::max(largest, lane_bytes);
+    }
+    return largest;
+}
+
+// Lanes processed at once: at most `requested` (0 = one per core), at most the lane
+// count, and only as many as fit a 4 GiB table budget.
+int tls_workers(int requested, int lanes, int table_bits) {
+    constexpr std::uint64_t kBudget = std::uint64_t{4} << 30;
+    // Tables plus ~20 MB of fixed state per lane, rounded up to 32 MiB.
+    const std::uint64_t lane_bytes = (std::uint64_t{44} << table_bits) + (std::uint64_t{32} << 20);
+    const auto fit = static_cast<int>(std::max<std::uint64_t>(1, kBudget / lane_bytes));
+    const int cores = requested > 0
+        ? requested
+        : static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    return std::max(1, std::min({fit, cores, lanes}));
+}
+
+// One network step for the byte at `position` (position 0 has no history: uniform).
+[[gnu::noinline]] void tls_network_step(
+    Transformer& model,
+    Transformer* second_view,
+    const std::uint8_t* data,
+    std::size_t position,
+    float* logits,
+    float* tree,
+    float* second_tree,
+    int& argmax,
+    float& pmax
+) {
+    // The predictor uses only the first view's argmax and max probability.
+    int second_argmax = 0;
+    float second_pmax = 0.0F;
+    if (position == 0) {
+        uniform_tree(tree, argmax, pmax);
+        if (second_view) {
+            uniform_tree(second_tree, second_argmax, second_pmax);
+        }
+        return;
+    }
+    model.forward(data[position - 1], logits);
+    network_tree(logits, tree, argmax, pmax);
+    if (second_view) {
+        second_view->forward(data[position - 1], logits);
+        network_tree(logits, second_tree, second_argmax, second_pmax);
+    }
+}
+
+std::vector<std::uint8_t> tls_encode_lane(
+    const std::uint8_t* data,
+    std::size_t length,
+    int window,
+    int views,
+    int table_bits
+) {
+    auto model = tls_model(window);
+    auto second_view = views > 1 ? tls_model(kSecondViewWindow) : nullptr;
+    auto predictor = std::make_unique<cm::Predictor>(table_bits);
+    predictor->set_data(data);
+    cm::Encoder encoder;
+    alignas(64) float logits[256];
+    alignas(64) float tree[512];
+    alignas(64) float second_tree[512];
+    for (std::size_t position = 0; position < length; ++position) {
+        int argmax = 0;
+        float pmax = 0.0F;
+        tls_network_step(
+            *model, second_view.get(), data, position, logits, tree, second_tree, argmax, pmax
+        );
+        predictor->set_network(tree, argmax, pmax, second_view ? second_tree : nullptr);
+        const int byte = data[position];
+        for (int bit_index = 7; bit_index >= 0; --bit_index) {
+            const int bit = (byte >> bit_index) & 1;
+            encoder.encode(bit, predictor->probability());
+            predictor->update(bit);
+        }
+        predictor->end_byte(data, static_cast<std::int32_t>(position));
+    }
+    return encoder.finish();
+}
+
+void tls_decode_lane(
+    const std::uint8_t* payload,
+    std::size_t payload_bytes,
+    std::uint8_t* out,
+    std::size_t length,
+    int window,
+    int views,
+    int table_bits
+) {
+    auto model = tls_model(window);
+    auto second_view = views > 1 ? tls_model(kSecondViewWindow) : nullptr;
+    auto predictor = std::make_unique<cm::Predictor>(table_bits);
+    predictor->set_data(out);
+    cm::Decoder decoder(payload, payload_bytes);
+    alignas(64) float logits[256];
+    alignas(64) float tree[512];
+    alignas(64) float second_tree[512];
+    for (std::size_t position = 0; position < length; ++position) {
+        int argmax = 0;
+        float pmax = 0.0F;
+        tls_network_step(
+            *model, second_view.get(), out, position, logits, tree, second_tree, argmax, pmax
+        );
+        predictor->set_network(tree, argmax, pmax, second_view ? second_tree : nullptr);
+        int byte = 0;
+        for (int bit_index = 0; bit_index < 8; ++bit_index) {
+            const int bit = decoder.decode(predictor->probability());
+            predictor->update(bit);
+            byte = byte * 2 + bit;
+        }
+        out[position] = static_cast<std::uint8_t>(byte);
+        predictor->end_byte(out, static_cast<std::int32_t>(position));
+    }
+}
+
+// Runs fn(lane) for every lane on `workers` threads. Once any lane throws, workers
+// start no further lanes (lanes already running finish), and an exception is
+// rethrown after all workers have stopped.
+template <class Fn>
+void tls_run_lanes(int lanes, int workers, Fn&& fn) {
+    std::atomic<bool> failed{false};
+    std::vector<std::future<void>> jobs;
+    jobs.reserve(workers);
+    try {
+        for (int worker = 0; worker < workers; ++worker) {
+            jobs.push_back(std::async(std::launch::async, [&, worker] {
+                for (int lane = worker; lane < lanes && !failed.load(); lane += workers) {
+                    try {
+                        fn(lane);
+                    } catch (...) {
+                        failed.store(true);
+                        throw;
+                    }
+                }
+            }));
+        }
+    } catch (...) {
+        failed.store(true);
+        throw;  // started workers stop at their next lane; their futures wait in ~future
+    }
+    for (auto& job : jobs) {
+        job.wait();
+    }
+    for (auto& job : jobs) {
+        job.get();
+    }
+}
+
+std::vector<std::uint8_t> compress_tls(
+    const std::vector<std::uint8_t>& input,
+    int lanes,
+    int workers,
+    int window,
+    int views,
+    int table_bits_override
+) {
+    if (views < 1 || views > 2) {
+        throw std::runtime_error("--views must be 1 or 2");
+    }
+    if (window < 1 || window > layout::kContext) {
+        throw std::runtime_error("--window must be 1..1536");
+    }
+    if (lanes < 1 || lanes > 255) {
+        throw std::runtime_error("--lanes must be 1..255");
+    }
+    // Inputs too small for the requested lanes (< 4 KiB per lane) use one lane.
+    if (input.size() < static_cast<std::size_t>(lanes) * 4096) {
+        lanes = 1;
+    }
+    while (lanes < 255 && tls_largest_lane(input.size(), lanes) >= kTlsMaxLaneBytes) {
+        ++lanes;
+    }
+    if (tls_largest_lane(input.size(), lanes) >= kTlsMaxLaneBytes) {
+        throw std::runtime_error("input too large for TLS1");
+    }
+    const int limit = tls_table_bits_limit(tls_largest_lane(input.size(), lanes));
+    const int table_bits = table_bits_override != 0 ? table_bits_override : limit;
+    if (table_bits < kTlsMinTableBits || table_bits > limit) {
+        throw std::runtime_error(
+            "--table-bits must be 16.." + std::to_string(limit) + " for this input"
+        );
+    }
+    std::vector<std::vector<std::uint8_t>> payloads(lanes);
+    tls_run_lanes(lanes, tls_workers(workers, lanes, table_bits), [&](int lane) {
+        const std::size_t begin = tls_lane_start(input.size(), lanes, lane);
+        const std::size_t end = tls_lane_start(input.size(), lanes, lane + 1);
+        payloads[lane] = tls_encode_lane(
+            input.data() + begin, end - begin, window, views, table_bits
+        );
+    });
+    std::vector<std::uint8_t> out = {'T', 'L', 'S', '1'};
+    append_scalar(out, static_cast<std::uint64_t>(input.size()));
+    append_scalar(out, static_cast<std::uint32_t>(crc32_bytes(input.data(), input.size())));
+    const auto fingerprint = tls_fingerprint();
+    out.insert(out.end(), fingerprint.begin(), fingerprint.end());
+    append_scalar(out, static_cast<std::uint16_t>(window));
+    out.push_back(static_cast<std::uint8_t>(views));
+    out.push_back(static_cast<std::uint8_t>(table_bits));
+    out.push_back(static_cast<std::uint8_t>(lanes));
+    for (const auto& payload : payloads) {
+        append_scalar(out, static_cast<std::uint64_t>(payload.size()));
+    }
+    for (const auto& payload : payloads) {
+        out.insert(out.end(), payload.begin(), payload.end());
+    }
+    return out;
+}
+
+// Decoding validates every header field before allocating. Limits on untrusted input:
+// - context tables: at most 2^22 slots (~200 MB) per lane decoded at once;
+// - output: at most kTlsMaxBytesPerPayloadByte bytes per payload byte per lane, the
+//   format's real maximum ratio, so decode time and output memory scale with that.
+std::vector<std::uint8_t> decompress_tls(
+    const std::vector<std::uint8_t>& stream,
+    int workers
+) {
+    constexpr std::size_t kFixedHeader = 4 + 8 + 4 + 16 + 2 + 1 + 1 + 1;
+    if (stream.size() < kFixedHeader || std::memcmp(stream.data(), "TLS1", 4) != 0) {
+        throw std::runtime_error("not a TLS1 stream");
+    }
+    std::uint64_t size = 0;
+    std::uint32_t crc = 0;
+    std::uint16_t window = 0;
+    std::memcpy(&size, stream.data() + 4, 8);
+    std::memcpy(&crc, stream.data() + 12, 4);
+    const auto fingerprint = tls_fingerprint();
+    if (std::memcmp(stream.data() + 16, fingerprint.data(), 16) != 0) {
+        throw std::runtime_error("model or arithmetic-runtime fingerprint does not match stream");
+    }
+    std::memcpy(&window, stream.data() + 32, 2);
+    if (window < 1 || window > layout::kContext) {
+        throw std::runtime_error("bad TLS1 attention window");
+    }
+    const int views = stream[34];
+    if (views < 1 || views > 2) {
+        throw std::runtime_error("bad TLS1 view count");
+    }
+    const int table_bits = stream[35];
+    const int lanes = stream[36];
+    if (lanes < 1 || stream.size() < kFixedHeader + 8u * lanes) {
+        throw std::runtime_error("truncated TLS1 header");
+    }
+    std::vector<std::uint64_t> payload_bytes(lanes);
+    std::vector<std::uint64_t> payload_offset(lanes);
+    std::uint64_t offset = kFixedHeader + 8u * lanes;
+    for (int lane = 0; lane < lanes; ++lane) {
+        std::memcpy(&payload_bytes[lane], stream.data() + kFixedHeader + 8u * lane, 8);
+        if (payload_bytes[lane] > stream.size() - offset) {
+            throw std::runtime_error("truncated TLS1 payload");
+        }
+        payload_offset[lane] = offset;
+        offset += payload_bytes[lane];
+    }
+    if (offset != stream.size()) {
+        throw std::runtime_error("trailing bytes after TLS1 payload");
+    }
+    for (int lane = 0; lane < lanes; ++lane) {
+        const std::uint64_t lane_bytes =
+            tls_lane_start(size, lanes, lane + 1) - tls_lane_start(size, lanes, lane);
+        if (payload_bytes[lane] < 4
+            || lane_bytes >= kTlsMaxLaneBytes
+            || lane_bytes > (payload_bytes[lane] + 4) * kTlsMaxBytesPerPayloadByte) {
+            throw std::runtime_error("bad TLS1 lane size");
+        }
+    }
+    const int table_bits_limit = tls_table_bits_limit(tls_largest_lane(size, lanes));
+    if (table_bits < kTlsMinTableBits || table_bits > table_bits_limit) {
+        throw std::runtime_error("bad TLS1 table bits");
+    }
+    std::vector<std::uint8_t> out(size);
+    tls_run_lanes(lanes, tls_workers(workers, lanes, table_bits), [&](int lane) {
+        const std::size_t begin = tls_lane_start(size, lanes, lane);
+        const std::size_t end = tls_lane_start(size, lanes, lane + 1);
+        tls_decode_lane(
+            stream.data() + payload_offset[lane],
+            payload_bytes[lane],
+            out.data() + begin,
+            end - begin,
+            window,
+            views,
+            table_bits
+        );
+    });
+    if (crc32_bytes(out.data(), out.size()) != crc) {
+        throw std::runtime_error("TLS1 CRC mismatch");
+    }
+    return out;
+}
+
 std::vector<std::uint8_t> decompress_auto(
     const std::vector<std::uint8_t>& stream
 ) {
     if (stream.size() >= 4 && std::memcmp(stream.data(), "TLR0", 4) == 0) {
         return decompress_raw(stream);
+    }
+    if (stream.size() >= 4 && std::memcmp(stream.data(), "TLS1", 4) == 0) {
+        // One lane at a time: ~220 MB of model state and tables, plus input and output.
+        return decompress_tls(stream, 1);
     }
     if (stream.size() >= 4
         && (std::memcmp(stream.data(), "TLZ4", 4) == 0
@@ -2343,8 +2750,11 @@ void benchmark_persistent(
 void codec_usage(const char* executable) {
     std::fprintf(stderr,
         "       %s compress-parallel INPUT OUTPUT [--threads 1..4]\n"
-        "       %s decompress-parallel INPUT OUTPUT [--threads 1..4]\n",
-        executable, executable);
+        "       %s decompress-parallel INPUT OUTPUT [--threads 1..4]\n"
+        "       %s compress-cm INPUT OUTPUT [--lanes N] [--threads T] [--window W]\n"
+        "                  [--views 1|2] [--table-bits B]\n"
+        "       %s decompress-cm INPUT OUTPUT [--threads T]\n",
+        executable, executable, executable, executable);
     std::fprintf(
         stderr,
         "Usage: %s compress INPUT OUTPUT [--no-match]\n"
@@ -2400,6 +2810,60 @@ int main(int argc, char** argv) {
             return 2;
         }
         const std::string_view operation(argv[1]);
+        if (operation == "compress-cm" || operation == "decompress-cm") {
+            int lanes = 1;
+            int workers = 0;
+            int window = layout::kContext;
+            int views = 1;
+            int table_bits = 0;
+            const bool encode = operation == "compress-cm";
+            const std::string usage =
+                "usage: compress-cm INPUT OUTPUT [--lanes N] [--threads T] [--window W] "
+                "[--views 1|2] [--table-bits B]; "
+                "decompress-cm INPUT OUTPUT [--threads T]";
+            for (int a = 4; a < argc; a += 2) {
+                const std::string_view flag(argv[a]);
+                if (a + 1 >= argc) {
+                    throw std::runtime_error(usage);
+                }
+                std::size_t used = 0;
+                int value = 0;
+                try {
+                    value = std::stoi(argv[a + 1], &used);
+                } catch (const std::exception&) {
+                    used = 0;
+                }
+                if (used == 0 || argv[a + 1][used] != '\0') {
+                    throw std::runtime_error(
+                        std::string(flag) + " needs an integer value\n" + usage
+                    );
+                }
+                if (flag == "--threads") {
+                    workers = value;
+                } else if (encode && flag == "--lanes") {
+                    lanes = value;
+                } else if (encode && flag == "--window") {
+                    window = value;
+                } else if (encode && flag == "--views") {
+                    views = value;
+                } else if (encode && flag == "--table-bits") {
+                    if (value < kTlsMinTableBits) {
+                        throw std::runtime_error("--table-bits must be at least 16");
+                    }
+                    table_bits = value;
+                } else {
+                    throw std::runtime_error(usage);
+                }
+            }
+            if (workers < 0) {
+                throw std::runtime_error("--threads must be >= 0 (0 = automatic)");
+            }
+            const auto input = read_binary(argv[2]);
+            write_binary(argv[3], encode
+                ? compress_tls(input, lanes, workers, window, views, table_bits)
+                : decompress_tls(input, workers));
+            return 0;
+        }
         if (operation == "compress-parallel" || operation == "decompress-parallel") {
             int workers = 4;
             if (argc == 6 && std::string_view(argv[4]) == "--threads"
