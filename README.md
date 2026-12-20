@@ -80,11 +80,13 @@ header carries a fingerprint so a mismatched decoder refuses to run.
 
 | Path | |
 | --- | --- |
-| `native/` | C++/NEON/assembly codec and inference kernels |
+| `native/` | C++/NEON/assembly codec and inference kernels (`cm.h`, `cm_tables.h`: the TLS1 context-mixing stage) |
 | `model/` | Jolt: exported layout header, 7 MB weight image, export manifest, training config, match-model mixing weights, corpus manifest |
 | `scripts/compile.sh` | builds the codec from a header + weight image |
 | `scripts/export.sh` | exports a PyTorch checkpoint into a header + weight image |
 | `scripts/check.sh` | reproduces the reference stream sizes |
+| `scripts/check_tls.sh` | TLS1 round trips on the check slices (`make check-tls`) |
+| `scripts/gen_cm_tables.py` | regenerates `native/cm_tables.h` |
 | `python/` | model definition, training loop and exporter (`pip install -e python`) |
 | `configs/jolt.toml` | final-stage training configuration of Jolt |
 | `bench/compare/` | the same-machine benchmark harness, its published results, and the chart script |
@@ -123,6 +125,13 @@ python3 bench.py table
 cmix v21 and paq8px aren't vendored: build them yourself and set their paths in
 `bench_config.json` (created on first run). New results go to `results-local/`;
 the published ones are in `results/`.
+
+## TLS1 (opt-in)
+
+`compress-cm` is an opt-in stream format for the same model: a sliding context
+plus a context-mixing back end, giving about 6% smaller output on the held-out
+slices at more memory and time (measured on an M6 build; not yet on an M4).
+See [docs/TLS1.md](docs/TLS1.md).
 
 ## Caveats
 

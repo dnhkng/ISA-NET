@@ -2454,6 +2454,43 @@ class Transformer {
 #endif
     }
 
+#if defined(TERNLOG_SHARED_ROPE)
+    // Deterministic RoPE (no libm) for this model from now on: frequencies and sin/cos
+    // from exact_exp/exact_sincos.
+    void enable_exact_rope() {
+        exact_rope_ = true;
+        constexpr int local_pairs = kLocalQkHeadDim * kRopePairs / kQkHeadDim;
+        for (int index = 0; index < kRopePairs; ++index) {
+            rope_frequency_[index] =
+                static_cast<float>(exact_exp(-kLn10000 * index / kRopePairs));
+        }
+        for (int index = 0; index < local_pairs; ++index) {
+            local_rope_frequency_[index] =
+                static_cast<float>(exact_exp(-kLn10000 * index / local_pairs));
+        }
+#if defined(TERNLOG_RECURRENT_ROPE)
+        for (int index = 0; index < kRopePairs; ++index) {
+            exact_sincos(
+                rope_frequency_[index], rope_step_sine_[index], rope_step_cosine_[index]
+            );
+        }
+        for (int index = 0; index < local_pairs; ++index) {
+            exact_sincos(
+                local_rope_frequency_[index],
+                local_rope_step_sine_[index],
+                local_rope_step_cosine_[index]
+            );
+        }
+#endif
+        set_rope_position(tokens_seen_);
+    }
+#else
+    // Only the shared-RoPE build (the default) has the libm-free path.
+    void enable_exact_rope() {}
+#endif
+    void set_attention_window(int window) {
+        attention_window_limit_ = std::clamp(window, 1, static_cast<int>(layout::kContext));
+    }
     void reset() {
         tokens_seen_ = 0;
         previous_token_ = 0;
@@ -2991,10 +3028,10 @@ class Transformer {
                     kHeadDim
                 );
 #endif
-                const int count = static_cast<int>(std::min<std::uint64_t>(tokens_seen_ + 1, capacity));
-                const int oldest = tokens_seen_ + 1 > static_cast<std::uint64_t>(capacity)
-                    ? (slot + 1) % capacity
-                    : 0;
+                const int window = std::min(capacity, attention_window_limit_);
+                const int count =
+                    static_cast<int>(std::min<std::uint64_t>(tokens_seen_ + 1, window));
+                const int oldest = (slot + 1 + capacity - count) % capacity;
                 const float* query = qkv + head * kQkHeadDim;
                 const float attention_scale = head < layout::kLocalHeads
                     ? layout::kLocalAttentionScale
@@ -3761,7 +3798,80 @@ class Transformer {
     }
 
 #if defined(TERNLOG_SHARED_ROPE)
+    // Deterministic exp/sin/cos (no libm) for the TLS stream's RoPE, so its output does
+    // not depend on the OS math library. Reassociation is disabled so -ffast-math cannot
+    // fold the two-constant Cody-Waite reduction into one constant (FMA contraction may
+    // still fuse steps; the result is fixed for a given build).
+    static constexpr double kLn10000 = 9.21034037197618273607;
+    static double exact_exp(double x) {  // x in [-10, 0]: 2^k * e^r, |r| <= ln2/2
+#pragma clang fp reassociate(off)
+        constexpr double ln2_hi = 6.93147180369123816490e-01;
+        constexpr double ln2_lo = 1.90821492927058770002e-10;
+        const double kd = x * 1.44269504088896338700;
+        const int k = static_cast<int>(kd >= 0 ? kd + 0.5 : kd - 0.5);
+        const double r = (x - k * ln2_hi) - k * ln2_lo;
+        double term = 1.0;
+        double sum = 1.0;
+        for (int n = 1; n <= 14; ++n) {
+            term = term * r / n;
+            sum += term;
+        }
+        double scale = 1.0;
+        for (int i = 0; i < (k < 0 ? -k : k); ++i) scale *= 2.0;
+        return k < 0 ? sum / scale : sum * scale;
+    }
+    static void exact_sincos(double x, float& sine, float& cosine) {
+#pragma clang fp reassociate(off)
+        constexpr double inv_half_pi = 0.63661977236758134308;
+        constexpr double half_pi_hi = 1.5707963267341256e+00;   // pi/2 split for Cody-Waite
+        constexpr double half_pi_lo = 6.0771005065061922e-11;
+        const double qd = x * inv_half_pi;
+        const std::int64_t q = static_cast<std::int64_t>(qd >= 0 ? qd + 0.5 : qd - 0.5);
+        const double y = (x - static_cast<double>(q) * half_pi_hi)
+            - static_cast<double>(q) * half_pi_lo;
+        const double z = y * y;
+        const double s = y * (1.0 + z * (-1.0 / 6 + z * (1.0 / 120 + z * (-1.0 / 5040
+            + z * (1.0 / 362880 + z * (-1.0 / 39916800 + z * (1.0 / 6227020800.0)))))));
+        const double c = 1.0 + z * (-0.5 + z * (1.0 / 24 + z * (-1.0 / 720 + z * (1.0 / 40320
+            + z * (-1.0 / 3628800 + z * (1.0 / 479001600 + z * (-1.0 / 87178291200.0)))))));
+        switch (q & 3) {
+            case 0:
+                sine = static_cast<float>(s);
+                cosine = static_cast<float>(c);
+                break;
+            case 1:
+                sine = static_cast<float>(c);
+                cosine = static_cast<float>(-s);
+                break;
+            case 2:
+                sine = static_cast<float>(-s);
+                cosine = static_cast<float>(-c);
+                break;
+            default:
+                sine = static_cast<float>(-c);
+                cosine = static_cast<float>(s);
+                break;
+        }
+    }
     void set_rope_position(std::uint64_t position) {
+        if (exact_rope_) {
+            for (int index = 0; index < kRopePairs; ++index) {
+                exact_sincos(
+                    static_cast<double>(position) * rope_frequency_[index],
+                    rope_sine_[index],
+                    rope_cosine_[index]
+                );
+            }
+            constexpr int local_pairs = kLocalQkHeadDim * kRopePairs / kQkHeadDim;
+            for (int index = 0; index < local_pairs; ++index) {
+                exact_sincos(
+                    static_cast<double>(position) * local_rope_frequency_[index],
+                    local_rope_sine_[index],
+                    local_rope_cosine_[index]
+                );
+            }
+            return;
+        }
         for (int index = 0; index < kRopePairs; ++index) {
             const float angle = static_cast<float>(position) * rope_frequency_[index];
             rope_cosine_[index] = std::cos(angle);
@@ -3897,6 +4007,10 @@ class Transformer {
     std::array<float, kQkHeadDim / 2> local_rope_sine_{};
 #endif
     std::uint64_t tokens_seen_ = 0;
+    int attention_window_limit_ = layout::kContext;  // caps every head's attention span
+#if defined(TERNLOG_SHARED_ROPE)
+    bool exact_rope_ = false;
+#endif
     std::uint16_t previous_token_ = 0;
     std::array<std::uint16_t, 16> byte_history_{};
 #if defined(TERNLOG_BOOLEAN_VOCAB_HIERARCHY32X64)
